@@ -65,6 +65,21 @@ Input arguments are processed in the order provided:
 img2pdf -o bundle.pdf page-001.jpg page-002.png page-003.jpg
 ```
 
+For long Windows command lines, provide the ordered paths in a JSON array:
+
+```json
+["page 001.jpg", "page 002.png", "page 003.jpg"]
+```
+
+```sh
+img2pdf -o bundle.pdf -list images.json
+```
+
+`-list` cannot be combined with positional image paths. Paths are interpreted
+relative to the process working directory, and JSON array order is PDF page
+order. The manifest is limited to 8 MiB to bound path-list memory; the default
+10,000-image limit still applies.
+
 Available limits:
 
 ```sh
@@ -90,10 +105,12 @@ go test ./...
 CGO_ENABLED=0 go build -trimpath -o img2pdf .
 ```
 
-Cross-compiled single-file artifacts are produced by GitHub Actions for:
-
-- Linux: `386`, `arm64`
-- Windows: `386`, `amd64`
+GitHub Actions builds versioned binaries and SHA-256 files for Linux `386`,
+`amd64`, and `arm64`, and Windows `386` and `amd64`. Every workflow run
+publishes downloadable artifacts; pushing a `v*` tag also publishes the files
+as GitHub Release assets. For manual deployment, download the matching OS and
+architecture binary and its `.sha256` file, verify the checksum, and place the
+binary in the configured smjk_git directory.
 
 Cross-compilation is not evidence of runtime compatibility. Windows 7 execution
-and Linux ARM64 resource measurements still require those real environments.
+and Linux 386/ARM64 resource measurements still require those real environments.

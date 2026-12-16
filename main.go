@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -13,6 +14,7 @@ const (
 	defaultMaxPixels = int64(12_000_000)
 	defaultMaxImages = 10_000
 	defaultDPI       = 300
+	maxManifestBytes = int64(8 * 1024 * 1024)
 )
 
 func run(args []string) error {
@@ -23,6 +25,7 @@ func runContext(ctx context.Context, args []string) error {
 	flags := flag.NewFlagSet("img2pdf", flag.ContinueOnError)
 	flags.SetOutput(os.Stderr)
 	output := flags.String("o", "", "output PDF path")
+	manifest := flags.String("list", "", "JSON file containing ordered input image paths")
 	maxPixels := flags.Int64("max-pixels", defaultMaxPixels, "maximum pixels allowed in each image")
 	maxImages := flags.Int("max-images", defaultMaxImages, "maximum number of input images")
 	dpi := flags.Int("dpi", defaultDPI, "image resolution used to set PDF page size")
@@ -42,6 +45,16 @@ func runContext(ctx context.Context, args []string) error {
 		return fmt.Errorf("-dpi must be between 1 and 2400")
 	}
 	inputs := flags.Args()
+	if *manifest != "" {
+		if len(inputs) > 0 {
+			return fmt.Errorf("-list cannot be combined with positional image paths")
+		}
+		var err error
+		inputs, err = readManifest(*manifest)
+		if err != nil {
+			return fmt.Errorf("read input manifest: %w", err)
+		}
+	}
 	if len(inputs) == 0 {
 		return fmt.Errorf("at least one JPEG or PNG input is required")
 	}
@@ -52,6 +65,30 @@ func runContext(ctx context.Context, args []string) error {
 		maxPixels: *maxPixels,
 		dpi:       *dpi,
 	})
+}
+
+func readManifest(path string) ([]string, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if info.Size() > maxManifestBytes {
+		return nil, fmt.Errorf("manifest exceeds %d bytes", maxManifestBytes)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var inputs []string
+	if err := json.Unmarshal(data, &inputs); err != nil {
+		return nil, fmt.Errorf("invalid JSON array: %w", err)
+	}
+	for i, input := range inputs {
+		if input == "" {
+			return nil, fmt.Errorf("entry %d is empty", i+1)
+		}
+	}
+	return inputs, nil
 }
 
 func main() {

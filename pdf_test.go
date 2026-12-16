@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"image"
 	"image/color"
@@ -177,6 +178,84 @@ func TestRunRejectsImageCountOverLimit(t *testing.T) {
 	err := run([]string{"-o", "ignored.pdf", "-max-images", "1", "one.jpg", "two.jpg"})
 	if err == nil || !strings.Contains(err.Error(), "exceeds -max-images limit 1") {
 		t.Fatalf("expected input count limit error, got %v", err)
+	}
+}
+
+func TestRunManifestPreservesOrderAndSupportsUnicodePaths(t *testing.T) {
+	dir := t.TempDir()
+	jpegPath := filepath.Join(dir, "page 2.jpg")
+	pngPath := filepath.Join(dir, "第1页.png")
+	writeJPEG(t, jpegPath, color.RGBA{R: 220, G: 20, B: 30, A: 255})
+	writePNGSize(t, pngPath, color.NRGBA{R: 10, G: 80, B: 180, A: 255}, 3, 2)
+
+	manifestPath := filepath.Join(dir, "ordered images.json")
+	manifest, err := json.Marshal([]string{pngPath, jpegPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(manifestPath, manifest, 0600); err != nil {
+		t.Fatal(err)
+	}
+	output := filepath.Join(dir, "result.pdf")
+	if err := run([]string{"-o", output, "-list", manifestPath}); err != nil {
+		t.Fatal(err)
+	}
+
+	data := readFile(t, output)
+	assertPDF(t, data, 2)
+	firstAt := bytes.Index(data, []byte("/MediaBox [0 0 0.720000 0.480000]"))
+	secondAt := bytes.Index(data, []byte("/MediaBox [0 0 0.480000 0.480000]"))
+	if firstAt < 0 || secondAt < 0 || firstAt >= secondAt {
+		t.Fatalf("manifest order was not preserved: first=%d second=%d", firstAt, secondAt)
+	}
+}
+
+func TestRunRejectsInvalidManifestInput(t *testing.T) {
+	dir := t.TempDir()
+	manifestPath := filepath.Join(dir, "images.json")
+	output := filepath.Join(dir, "result.pdf")
+	for _, test := range []struct {
+		name string
+		data string
+		want string
+	}{
+		{name: "invalid json", data: "{", want: "invalid JSON array"},
+		{name: "empty path", data: `[""]`, want: "entry 1 is empty"},
+		{name: "empty list", data: `[]`, want: "at least one JPEG or PNG"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if err := os.WriteFile(manifestPath, []byte(test.data), 0600); err != nil {
+				t.Fatal(err)
+			}
+			err := run([]string{"-o", output, "-list", manifestPath})
+			if err == nil || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("expected error containing %q, got %v", test.want, err)
+			}
+		})
+	}
+
+	if err := os.WriteFile(manifestPath, []byte("[]"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	err := run([]string{"-o", output, "-list", manifestPath, "extra.jpg"})
+	if err == nil || !strings.Contains(err.Error(), "cannot be combined") {
+		t.Fatalf("expected manifest/positional conflict error, got %v", err)
+	}
+
+	file, err := os.Create(manifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Truncate(maxManifestBytes + 1); err != nil {
+		file.Close()
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	err = run([]string{"-o", output, "-list", manifestPath})
+	if err == nil || !strings.Contains(err.Error(), "manifest exceeds") {
+		t.Fatalf("expected oversized manifest error, got %v", err)
 	}
 }
 
