@@ -259,6 +259,19 @@ func TestRunRejectsInvalidManifestInput(t *testing.T) {
 	}
 }
 
+func TestRunRejectsManifestImageCountOverLimit(t *testing.T) {
+	dir := t.TempDir()
+	manifestPath := filepath.Join(dir, "images.json")
+	manifest := []byte(`["one.jpg","two.jpg"]`)
+	if err := os.WriteFile(manifestPath, manifest, 0600); err != nil {
+		t.Fatal(err)
+	}
+	err := run([]string{"-o", filepath.Join(dir, "result.pdf"), "-max-images", "1", "-list", manifestPath})
+	if err == nil || !strings.Contains(err.Error(), "exceeds -max-images limit 1") {
+		t.Fatalf("expected manifest image count limit error, got %v", err)
+	}
+}
+
 func assertPDF(t *testing.T, data []byte, pageCount int) {
 	t.Helper()
 	if !bytes.HasPrefix(data, []byte("%PDF-1.5")) || !bytes.HasSuffix(bytes.TrimSpace(data), []byte("%%EOF")) {
