@@ -115,12 +115,12 @@ go test ./...
 CGO_ENABLED=0 go build -trimpath -o img2pdf .
 ```
 
-GitHub Actions builds versioned binaries and SHA-256 files for Windows `amd64`
-and Linux `amd64` and `arm64`. Every workflow run
+GitHub Actions builds versioned binaries and SHA-256 files for Linux `386`,
+`amd64`, and `arm64`, and Windows `386` and `amd64`. Every workflow run
 publishes downloadable artifacts; pushing a `v*` tag also publishes the files
 as GitHub Release assets. For manual deployment, download the matching OS and
 architecture binary and its `.sha256` file, verify the checksum, and place the
 binary in the configured smjk_git directory.
 
 Cross-compilation is not evidence of runtime compatibility. Windows 7 execution
-and Linux ARM64 resource measurements still require those real environments.
+and Linux 386/ARM64 resource measurements still require those real environments.
