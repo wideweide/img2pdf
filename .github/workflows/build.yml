@@ -26,10 +26,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - goos: linux
-            goarch: 386
-            artifact: linux-386
-            extension: ""
+          - goos: windows
+            goarch: amd64
+            artifact: windows-amd64
+            extension: ".exe"
           - goos: linux
             goarch: amd64
             artifact: linux-amd64
@@ -38,14 +38,6 @@ jobs:
             goarch: arm64
             artifact: linux-arm64
             extension: ""
-          - goos: windows
-            goarch: 386
-            artifact: windows-386
-            extension: ".exe"
-          - goos: windows
-            goarch: amd64
-            artifact: windows-amd64
-            extension: ".exe"
     env:
       CGO_ENABLED: 0
       GOOS: ${{ matrix.goos }}

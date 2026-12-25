@@ -362,6 +362,98 @@ func write16BitPNG(t *testing.T, path string) {
 	}
 }
 
+func writeNoisePNG(t *testing.T, path string, width, height, seed int) {
+	t.Helper()
+	img := image.NewNRGBA(image.Rect(0, 0, width, height))
+	for y := 0; y < height; y++ {
+		for x := 0; x < width; x++ {
+			state := uint32((x+1)*73856093 ^ (y+1)*19349663 ^ seed*83492791)
+			state ^= state << 13
+			state ^= state >> 17
+			state ^= state << 5
+			v := state & 0xff
+			img.SetNRGBA(x, y, color.NRGBA{R: uint8(v), G: uint8(v ^ 0x5a), B: uint8((v * 7) & 0xff), A: 255})
+		}
+	}
+	file, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := png.Encode(file, img); err != nil {
+		file.Close()
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestConvertImagesWithMaxPDFBytesSplitsInSinglePass(t *testing.T) {
+	dir := t.TempDir()
+	inputs := make([]string, 4)
+	for i := range inputs {
+		inputs[i] = filepath.Join(dir, fmt.Sprintf("noise-%d.png", i))
+		writeNoisePNG(t, inputs[i], 200, 200, i+1)
+	}
+	output := filepath.Join(dir, "merged.pdf")
+	const limit = 120 * 1024
+	parts, err := convertImagesPartsContext(context.Background(), inputs, output, convertOptions{
+		maxPixels:   100000,
+		dpi:         300,
+		maxPDFBytes: limit,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(parts) < 2 {
+		t.Fatalf("expected multiple parts under limit %d, got %d", limit, len(parts))
+	}
+	var indices []int
+	for i, part := range parts {
+		if part.Size > limit {
+			t.Fatalf("part %d size %d exceeds limit %d", i+1, part.Size, limit)
+		}
+		assertPDF(t, readFile(t, part.File), len(part.Pages))
+		indices = append(indices, part.Pages...)
+	}
+	if len(indices) != len(inputs) {
+		t.Fatalf("parts must cover all inputs: got %v", indices)
+	}
+	for i, idx := range indices {
+		if idx != i {
+			t.Fatalf("part page order must match input order: got %v", indices)
+		}
+	}
+	reportBytes := readFile(t, filepath.Join(dir, "merged.parts.json"))
+	var reported []pdfPart
+	if err := json.Unmarshal(reportBytes, &reported); err != nil {
+		t.Fatalf("invalid parts report: %v", err)
+	}
+	if len(reported) != len(parts) {
+		t.Fatalf("parts report count mismatch: %d vs %d", len(reported), len(parts))
+	}
+	for i := range reported {
+		if reported[i].File != parts[i].File || reported[i].Size != parts[i].Size {
+			t.Fatalf("parts report entry %d mismatch", i)
+		}
+	}
+}
+
+func TestConvertImagesRejectsSinglePageOverMaxPDFBytes(t *testing.T) {
+	dir := t.TempDir()
+	input := filepath.Join(dir, "noise.png")
+	writeNoisePNG(t, input, 120, 120, 1)
+	output := filepath.Join(dir, "merged.pdf")
+	_, err := convertImagesPartsContext(context.Background(), []string{input}, output, convertOptions{
+		maxPixels:   100000,
+		dpi:         300,
+		maxPDFBytes: 1024,
+	})
+	if err == nil || !strings.Contains(err.Error(), "single image PDF exceeds") {
+		t.Fatalf("expected single-page limit error, got %v", err)
+	}
+}
+
 func readFile(t *testing.T, path string) []byte {
 	t.Helper()
 	data, err := os.ReadFile(path)

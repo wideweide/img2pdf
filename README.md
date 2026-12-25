@@ -1,7 +1,7 @@
 # img2pdf
 
 `img2pdf` is a standalone Go CLI that combines ordered JPEG/JPG and PNG inputs
-into one PDF. It has no third-party Go dependencies and processes one image at a
+into one or more size-bounded PDF parts. It has no third-party Go dependencies and processes one image at a
 time.
 
 ## Resource limits and format behavior
@@ -87,8 +87,18 @@ img2pdf -o bundle.pdf \
   -max-pixels 12000000 \
   -max-images 10000 \
   -dpi 300 \
+  -max-pdf-size-mb 80 \
   page-001.jpg page-002.png
 ```
+
+`-max-pdf-size-mb` (default `0`, meaning one PDF with no size cap) bounds each
+generated PDF part. The writer checks the exact projected final size (including
+the already-compressed PNG stream length and xref/trailer overhead) before
+adding each page, so every image is decoded/compressed only once and each
+part stays under the limit. If the limit is exceeded, `bundle-1.pdf`,
+`bundle-2.pdf`, … and `bundle.parts.json` (an array of
+`{file, size, pages}` with 0-based input indices) are written in input order.
+A single image whose PDF would exceed the limit fails explicitly.
 
 The CLI rejects an existing output file rather than overwriting it. Inputs are
 identified by their contents; file extensions do not determine their format.
@@ -105,12 +115,12 @@ go test ./...
 CGO_ENABLED=0 go build -trimpath -o img2pdf .
 ```
 
-GitHub Actions builds versioned binaries and SHA-256 files for Linux `386`,
-`amd64`, and `arm64`, and Windows `386` and `amd64`. Every workflow run
+GitHub Actions builds versioned binaries and SHA-256 files for Windows `amd64`
+and Linux `amd64` and `arm64`. Every workflow run
 publishes downloadable artifacts; pushing a `v*` tag also publishes the files
 as GitHub Release assets. For manual deployment, download the matching OS and
 architecture binary and its `.sha256` file, verify the checksum, and place the
 binary in the configured smjk_git directory.
 
 Cross-compilation is not evidence of runtime compatibility. Windows 7 execution
-and Linux 386/ARM64 resource measurements still require those real environments.
+and Linux ARM64 resource measurements still require those real environments.

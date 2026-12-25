@@ -29,6 +29,7 @@ func runContext(ctx context.Context, args []string) error {
 	maxPixels := flags.Int64("max-pixels", defaultMaxPixels, "maximum pixels allowed in each image")
 	maxImages := flags.Int("max-images", defaultMaxImages, "maximum number of input images")
 	dpi := flags.Int("dpi", defaultDPI, "image resolution used to set PDF page size")
+	maxPdfSizeMB := flags.Float64("max-pdf-size-mb", 0, "maximum size in MiB for each generated PDF part (0 means single PDF)")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -61,9 +62,17 @@ func runContext(ctx context.Context, args []string) error {
 	if len(inputs) > *maxImages {
 		return fmt.Errorf("input count %d exceeds -max-images limit %d", len(inputs), *maxImages)
 	}
+	var maxPDFBytes int64
+	if *maxPdfSizeMB > 0 {
+		maxPDFBytes = int64(*maxPdfSizeMB * 1024 * 1024)
+		if maxPDFBytes <= 0 {
+			return fmt.Errorf("-max-pdf-size-mb is too small")
+		}
+	}
 	return convertImagesContext(ctx, inputs, *output, convertOptions{
-		maxPixels: *maxPixels,
-		dpi:       *dpi,
+		maxPixels:    *maxPixels,
+		dpi:          *dpi,
+		maxPDFBytes:  maxPDFBytes,
 	})
 }
 

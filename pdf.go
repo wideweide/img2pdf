@@ -3,6 +3,7 @@ package main
 import (
 	"compress/zlib"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"image"
@@ -12,17 +13,37 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 const (
 	pdfVersion        = "%PDF-1.5\n%\xE2\xE3\xCF\xD3\n"
 	rasterChunkPixels = 8192
 	maxPDFOffset      = 9_999_999_999
+	// Conservative upper bounds for per-page PDF object overhead and xref/trailer tail.
+	// Actual values are much smaller (~300B/page, ~130+40*pages bytes tail).
+	pageObjectOverhead = 1024
+	tailBaseBytes      = 256
+	tailPerPageBytes   = 64
 )
 
 type convertOptions struct {
-	maxPixels int64
-	dpi       int
+	maxPixels   int64
+	dpi         int
+	maxPDFBytes int64 // 0 = single PDF (legacy behavior)
+}
+
+type pdfPart struct {
+	File  string `json:"file"`
+	Size  int64  `json:"size"`
+	Pages []int  `json:"pages"` // 0-based input indices, in original order
+}
+
+type activePart struct {
+	file    *os.File
+	tmpPath string
+	writer  *pdfWriter
+	pages   []int
 }
 
 type imageInfo struct {
@@ -46,82 +67,238 @@ func convertImages(inputs []string, output string, options convertOptions) (err 
 	return convertImagesContext(context.Background(), inputs, output, options)
 }
 
-func convertImagesContext(ctx context.Context, inputs []string, output string, options convertOptions) (err error) {
+func convertImagesContext(ctx context.Context, inputs []string, output string, options convertOptions) error {
+	_, err := convertImagesPartsContext(ctx, inputs, output, options)
+	return err
+}
+
+// convertImagesPartsContext 按 maxPDFBytes 逐图判断边界并流式生成一个或多个 PDF part。
+// 每张图片只检查/解码/压缩一次；PNG 的 zlib 压缩流在写入 PDF 前已生成，可精确预测添加该页后的最终 PDF 大小。
+func convertImagesPartsContext(ctx context.Context, inputs []string, output string, options convertOptions) (result []pdfPart, err error) {
 	if len(inputs) == 0 {
-		return errors.New("no input images")
+		return nil, errors.New("no input images")
 	}
-	if options.maxPixels < 1 || options.dpi < 1 {
-		return errors.New("invalid conversion limits")
+	if options.maxPixels < 1 || options.dpi < 1 || options.maxPDFBytes < 0 {
+		return nil, errors.New("invalid conversion limits")
 	}
 	output, err = filepath.Abs(output)
 	if err != nil {
-		return fmt.Errorf("resolve output path: %w", err)
-	}
-	if _, err := os.Lstat(output); err == nil {
-		return fmt.Errorf("output already exists: %s", output)
-	} else if !os.IsNotExist(err) {
-		return fmt.Errorf("inspect output path: %w", err)
+		return nil, fmt.Errorf("resolve output path: %w", err)
 	}
 	if err := os.MkdirAll(filepath.Dir(output), 0755); err != nil {
-		return fmt.Errorf("create output directory: %w", err)
+		return nil, fmt.Errorf("create output directory: %w", err)
 	}
-	temp, err := os.CreateTemp(filepath.Dir(output), ".img2pdf-*.tmp")
-	if err != nil {
-		return fmt.Errorf("create temporary PDF: %w", err)
-	}
-	tempPath := temp.Name()
+
+	var parts []*activePart
 	defer func() {
 		var cleanupErr error
-		if temp != nil {
-			if closeErr := temp.Close(); closeErr != nil {
-				cleanupErr = errors.Join(cleanupErr, closeErr)
-			}
-		}
-		if tempPath != "" {
-			if removeErr := os.Remove(tempPath); removeErr != nil && !os.IsNotExist(removeErr) {
-				cleanupErr = errors.Join(cleanupErr, removeErr)
-			}
+		for _, p := range parts {
+			cleanupErr = errors.Join(cleanupErr, closeActivePartTemp(p))
 		}
 		if cleanupErr != nil {
 			err = errors.Join(err, fmt.Errorf("clean temporary PDF: %w", cleanupErr))
 		}
 	}()
 
-	writer := newPDFWriter(temp)
-	if _, err := io.WriteString(temp, pdfVersion); err != nil {
-		return fmt.Errorf("write PDF header: %w", err)
+	startPart := func() (*activePart, error) {
+		temp, err := os.CreateTemp(filepath.Dir(output), ".img2pdf-*.tmp")
+		if err != nil {
+			return nil, fmt.Errorf("create temporary PDF: %w", err)
+		}
+		p := &activePart{file: temp, tmpPath: temp.Name(), writer: newPDFWriter(temp)}
+		parts = append(parts, p)
+		if _, err := io.WriteString(temp, pdfVersion); err != nil {
+			return nil, fmt.Errorf("write PDF header: %w", err)
+		}
+		return p, nil
+	}
+	finishPart := func(p *activePart) error {
+		if err := p.writer.finish(); err != nil {
+			return fmt.Errorf("finish PDF: %w", err)
+		}
+		if err := p.file.Sync(); err != nil {
+			return fmt.Errorf("sync PDF: %w", err)
+		}
+		if err := p.file.Close(); err != nil {
+			p.file = nil
+			return fmt.Errorf("close PDF: %w", err)
+		}
+		p.file = nil
+		return nil
+	}
+
+	current, err := startPart()
+	if err != nil {
+		return nil, err
 	}
 	for index, input := range inputs {
 		if err := ctx.Err(); err != nil {
-			return err
+			return nil, err
 		}
 		info, err := inspectImage(ctx, input, options.maxPixels)
 		if err != nil {
-			return fmt.Errorf("input %d (%s): %w", index+1, input, err)
+			return nil, fmt.Errorf("input %d (%s): %w", index+1, input, err)
 		}
-		if err := writer.writeImagePage(ctx, input, info, options.dpi); err != nil {
-			return fmt.Errorf("input %d (%s): %w", index+1, input, err)
+		pp, err := preparePageStreams(ctx, input, info)
+		if err != nil {
+			return nil, fmt.Errorf("input %d (%s): %w", index+1, input, err)
+		}
+		// 计算加入本页后最终 PDF 的保守上界（当前已写字节 + 本页流与对象开销 + xref/trailer 尾部）
+		streamBytes := pp.colorLength + pp.alphaLength
+		projected := current.writer.currentSize() + streamBytes + pageObjectOverhead +
+			tailBaseBytes + tailPerPageBytes*(int64(current.writer.pageCount)+1)
+		if options.maxPDFBytes > 0 && projected > options.maxPDFBytes {
+			if current.writer.pageCount == 0 {
+				cleanupPrepared(pp)
+				return nil, fmt.Errorf("input %d (%s): single image PDF exceeds maxPdfSizeMB (%.2f MiB)",
+					index+1, input, float64(options.maxPDFBytes)/(1024*1024))
+			}
+			if err := finishPart(current); err != nil {
+				cleanupPrepared(pp)
+				return nil, err
+			}
+			current, err = startPart()
+			if err != nil {
+				cleanupPrepared(pp)
+				return nil, err
+			}
+		}
+		writeErr := current.writePreparedPage(ctx, input, index, info, pp, options.dpi)
+		cleanupPrepared(pp)
+		if writeErr != nil {
+			return nil, fmt.Errorf("input %d (%s): %w", index+1, input, writeErr)
 		}
 	}
 	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := finishPart(current); err != nil {
+		return nil, err
+	}
+
+	// 发布：单 part（或未启用上限）写回 -o 指定路径；多 part 使用 <base>-1.pdf… + <base>.parts.json
+	multi := len(parts) > 1
+	base := strings.TrimSuffix(output, ".pdf")
+	targets := make([]string, len(parts))
+	if !multi {
+		targets[0] = output
+	} else {
+		for i := range parts {
+			targets[i] = fmt.Sprintf("%s-%d.pdf", base, i+1)
+		}
+	}
+	reportPath := base + ".parts.json"
+	for _, target := range targets {
+		if _, err := os.Lstat(target); err == nil {
+			return nil, fmt.Errorf("output already exists: %s", target)
+		} else if !os.IsNotExist(err) {
+			return nil, fmt.Errorf("inspect output path: %w", err)
+		}
+	}
+	if multi {
+		if _, err := os.Lstat(reportPath); err == nil {
+			return nil, fmt.Errorf("output already exists: %s", reportPath)
+		} else if !os.IsNotExist(err) {
+			return nil, fmt.Errorf("inspect report path: %w", err)
+		}
+	}
+
+	result = make([]pdfPart, len(parts))
+	published := []string{}
+	defer func() {
+		if err != nil {
+			for _, p := range published {
+				_ = os.Remove(p)
+			}
+		}
+	}()
+	for i, p := range parts {
+		info, statErr := os.Stat(p.tmpPath)
+		if statErr != nil {
+			return nil, fmt.Errorf("stat temporary PDF: %w", statErr)
+		}
+		if err := os.Rename(p.tmpPath, targets[i]); err != nil {
+			return nil, fmt.Errorf("publish PDF: %w", err)
+		}
+		p.tmpPath = ""
+		published = append(published, targets[i])
+		result[i] = pdfPart{File: targets[i], Size: info.Size(), Pages: append([]int(nil), p.pages...)}
+	}
+	if multi {
+		reportBytes, marshalErr := json.Marshal(result)
+		if marshalErr != nil {
+			return nil, fmt.Errorf("encode parts report: %w", marshalErr)
+		}
+		if writeErr := os.WriteFile(reportPath, reportBytes, 0644); writeErr != nil {
+			return nil, fmt.Errorf("write parts report: %w", writeErr)
+		}
+	}
+	return result, nil
+}
+
+func closeActivePartTemp(p *activePart) error {
+	if p == nil || p.tmpPath == "" {
+		return nil
+	}
+	if p.file != nil {
+		if err := p.file.Close(); err != nil {
+			return err
+		}
+		p.file = nil
+	}
+	if err := os.Remove(p.tmpPath); err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	if err := writer.finish(); err != nil {
-		return fmt.Errorf("finish PDF: %w", err)
-	}
-	if err := temp.Sync(); err != nil {
-		return fmt.Errorf("sync PDF: %w", err)
-	}
-	if err := temp.Close(); err != nil {
-		temp = nil
-		return fmt.Errorf("close PDF: %w", err)
-	}
-	temp = nil
-	if err := os.Rename(tempPath, output); err != nil {
-		return fmt.Errorf("publish PDF: %w", err)
-	}
-	tempPath = ""
+	p.tmpPath = ""
 	return nil
+}
+
+type preparedPage struct {
+	colorPath   string
+	alphaPath   string
+	colorLength int64
+	alphaLength int64
+}
+
+func preparePageStreams(ctx context.Context, path string, info imageInfo) (preparedPage, error) {
+	if !info.decode {
+		stat, err := os.Stat(path)
+		if err != nil {
+			return preparedPage{}, err
+		}
+		return preparedPage{colorLength: stat.Size()}, nil
+	}
+	img, format, err := decodeImage(ctx, path)
+	if err != nil {
+		return preparedPage{}, err
+	}
+	if format != info.format || img.Bounds().Dx() != info.width || img.Bounds().Dy() != info.height {
+		return preparedPage{}, errors.New("image header does not match decoded image")
+	}
+	colorPath, alphaPath, colorLength, alphaLength, err := spoolRaster(ctx, img, info.bitsPerComponent)
+	if err != nil {
+		return preparedPage{}, err
+	}
+	return preparedPage{
+		colorPath: colorPath, alphaPath: alphaPath,
+		colorLength: colorLength, alphaLength: alphaLength,
+	}, nil
+}
+
+func cleanupPrepared(pp preparedPage) {
+	for _, p := range []string{pp.colorPath, pp.alphaPath} {
+		if p != "" {
+			_ = os.Remove(p)
+		}
+	}
+}
+
+func (w *pdfWriter) currentSize() int64 {
+	offset, err := w.file.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return 0
+	}
+	return offset
 }
 
 func inspectImage(ctx context.Context, path string, maxPixels int64) (imageInfo, error) {
@@ -233,64 +410,33 @@ func (w *pdfWriter) writeObject(id int, body func(io.Writer) error) error {
 	return err
 }
 
-func (w *pdfWriter) writeImagePage(ctx context.Context, path string, info imageInfo, dpi int) (err error) {
-	var colorPath, alphaPath string
-	var colorLength, alphaLength int64
+func (p *activePart) writePreparedPage(ctx context.Context, path string, inputIndex int, info imageInfo, pp preparedPage, dpi int) error {
+	w := p.writer
 	colorSpace := info.colorSpace
 	filter := "/DCTDecode"
-	defer func() {
-		var cleanupErr error
-		for _, spoolPath := range []string{colorPath, alphaPath} {
-			if spoolPath != "" {
-				if removeErr := os.Remove(spoolPath); removeErr != nil && !os.IsNotExist(removeErr) {
-					cleanupErr = errors.Join(cleanupErr, removeErr)
-				}
-			}
-		}
-		if cleanupErr != nil {
-			err = errors.Join(err, fmt.Errorf("remove image spool files: %w", cleanupErr))
-		}
-	}()
-
-	if info.decode {
-		img, format, err := decodeImage(ctx, path)
-		if err != nil {
-			return err
-		}
-		if format != info.format || img.Bounds().Dx() != info.width || img.Bounds().Dy() != info.height {
-			return errors.New("image header does not match decoded image")
-		}
-		colorPath, alphaPath, colorLength, alphaLength, err = spoolRaster(ctx, img, info.bitsPerComponent)
-		if err != nil {
-			return err
-		}
+	if pp.colorPath != "" {
 		colorSpace = "/DeviceRGB"
 		filter = "/FlateDecode"
 	}
 
 	imageID := w.allocID()
 	var alphaID int
-	if alphaPath != "" {
+	if pp.alphaPath != "" {
 		alphaID = w.allocID()
 	}
 	contentID := w.allocID()
 	pageID := w.allocID()
 
-	imageFile := colorPath
-	imageLength := colorLength
+	imageFile := pp.colorPath
+	imageLength := pp.colorLength
 	if imageFile == "" {
 		imageFile = path
-		stat, err := os.Stat(path)
-		if err != nil {
-			return err
-		}
-		imageLength = stat.Size()
 	}
 	if err := w.writeImageObject(ctx, imageID, imageFile, imageLength, info.width, info.height, colorSpace, info.bitsPerComponent, filter, alphaID); err != nil {
 		return err
 	}
 	if alphaID != 0 {
-		if err := w.writeImageObject(ctx, alphaID, alphaPath, alphaLength, info.width, info.height, "/DeviceGray", info.bitsPerComponent, "/FlateDecode", 0); err != nil {
+		if err := w.writeImageObject(ctx, alphaID, pp.alphaPath, pp.alphaLength, info.width, info.height, "/DeviceGray", info.bitsPerComponent, "/FlateDecode", 0); err != nil {
 			return err
 		}
 	}
@@ -323,6 +469,7 @@ func (w *pdfWriter) writeImagePage(ctx context.Context, path string, info imageI
 	}
 	w.pageIDs = append(w.pageIDs, pageID)
 	w.pageCount++
+	p.pages = append(p.pages, inputIndex)
 	return nil
 }
 
